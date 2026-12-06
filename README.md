@@ -25,7 +25,9 @@ yang menjadi entry point:
 
 Gunakan hash commit penuh agar instalasi dapat diulang dan tidak berubah hanya
 karena branch atau tag dipindahkan. `entry` adalah path relatif di repositori
-modul. Nama modul hanya boleh memakai huruf, angka, `_`, dan `-`.
+modul. Nama modul harus identifier C+: diawali huruf atau `_`, lalu boleh
+berisi huruf, angka, dan `_`. MVP installer hanya memasang file entry `.cp`
+tunggal; file pendamping belum disalin.
 
 ## Menambahkan modul
 
