@@ -37,6 +37,7 @@ fn round(x) {
 fn round_to(x, places) {
   let whole_places = int(places)
   if whole_places == nil or whole_places != places { return nil }
+  places = whole_places
   if places < -9 or places > 9 { return nil }
   if places >= 0 {
     let scale = _pow10(places)

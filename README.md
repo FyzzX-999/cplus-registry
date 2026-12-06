@@ -38,4 +38,6 @@ tunggal; file pendamping belum disalin.
 Modul menjalankan kode saat diimpor, jadi katalog hanya boleh memuat modul yang
 telah ditinjau.
 
-Katalog ini masih kosong sampai modul pertama ditambahkan.
+Katalog awal menyediakan `float_utils`, modul satu file dengan helper pembulatan,
+clamp, interpolasi, dan perbandingan float dengan toleransi. Source package
+disimpan di `packages/float_utils/`.
