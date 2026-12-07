@@ -18,6 +18,12 @@
       "version": "0.2.0",
       "commit": "de668d6258388e64d3b8f3e67165571c82536fa6",
       "entry": "packages/harbor/harbor.cp"
+    },
+    "fmt": {
+      "git": "https://github.com/FyzzX-999/cplus-fmt.git",
+      "version": "1.0.0",
+      "commit": "3fc38bfb2381f1185fe899ee32285be2cb565771",
+      "entry": "fmt.cp"
     }
   }
 }
