@@ -22,7 +22,7 @@
     "fmt": {
       "git": "https://github.com/FyzzX-999/cplus-fmt.git",
       "version": "1.0.0",
-      "commit": "3fc38bfb2381f1185fe899ee32285be2cb565771",
+      "commit": "61ec708317763ae54e6f3cfe3dc0ca746393e7ad",
       "entry": "fmt.cp"
     }
   }
