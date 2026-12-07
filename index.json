@@ -12,6 +12,12 @@
       "version": "0.4.0",
       "commit": "2acc6baa54a865e5c21167bcb2616436c23430a5",
       "entry": "rich.cp"
+    },
+    "harbor": {
+      "git": "https://github.com/RydzzKen/cplus-registry.git",
+      "version": "0.1.0",
+      "commit": "d2ed9cb3b1f7ded52988078f879d7d275a51fe93",
+      "entry": "packages/harbor/harbor.cp"
     }
   }
 }
