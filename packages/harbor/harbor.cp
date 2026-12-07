@@ -23,6 +23,8 @@
 # Helpers: harbor.json, harbor.text, harbor.html, harbor.html_file,
 #          harbor.file, harbor.status, harbor.redirect,
 #          harbor.redirect_code, harbor.not_found.
+# App methods also include app.static(url_prefix, directory) for confined
+# static file serving (GET only, with an index.html default).
 
 import "net"
 import "json"
@@ -103,6 +105,34 @@ fn _read_file(path) {
   let r = shell.run("cat -- " + _shell_quote(path))
   if not r.ok { return nil }
   return r.out
+}
+
+fn _real_path(path) {
+  let r = shell.run("realpath -e -- " + _shell_quote(path))
+  if not r.ok { return nil }
+  let out = r.out
+  if len(out) > 0 and substr(out, len(out) - 1, 1) == "\n" {
+    out = substr(out, 0, len(out) - 1)
+  }
+  return out
+}
+
+fn _is_directory(path) {
+  let r = shell.run("test -d " + _shell_quote(path))
+  return r.ok
+}
+
+fn _is_regular_file(path) {
+  let r = shell.run("test -f " + _shell_quote(path))
+  return r.ok
+}
+
+fn _within_directory(root, path) {
+  if root == "/" { return len(path) > 0 and substr(path, 0, 1) == "/" }
+  if len(path) <= len(root) { return false }
+  let root_match = substr(path, 0, len(root)) == root
+  let separator_match = substr(path, len(root), 1) == "/"
+  return root_match and separator_match
 }
 
 fn _extension(path) {
@@ -287,6 +317,85 @@ fn _match_route(route, method, path) {
   return params
 }
 
+# Relative file path kalau URL berada di mount; nil jika tidak cocok.
+fn _static_relative(prefix, path) {
+  if prefix == "/" {
+    if len(path) > 0 and substr(path, 0, 1) == "/" {
+      return substr(path, 1, len(path) - 1)
+    }
+    return nil
+  }
+  if path == prefix { return "" }
+  if len(path) > len(prefix) {
+    if substr(path, 0, len(prefix)) != prefix { return nil }
+    if substr(path, len(prefix), 1) != "/" { return nil }
+    return substr(path, len(prefix) + 1, len(path) - len(prefix) - 1)
+  }
+  return nil
+}
+
+# Decode %XX in URL paths, preserving '+' as a literal plus sign.
+fn _url_decode_path(s) {
+  let out = ""
+  let i = 0
+  while i < len(s) {
+    let ch = substr(s, i, 1)
+    if ch == "%" and i + 2 < len(s) {
+      let hi = _hexval(substr(s, i + 1, 1))
+      let lo = _hexval(substr(s, i + 2, 1))
+      if hi >= 0 and lo >= 0 {
+        let byte = hi * 16 + lo
+        if byte == 0 { return nil }
+        out = out + chr(byte)
+        i = i + 3
+      } else {
+        out = out + ch
+        i = i + 1
+      }
+    } else {
+      out = out + ch
+      i = i + 1
+    }
+  }
+  return out
+}
+
+fn _static_file(mount, relative) {
+  if relative == "" { relative = "index.html" }
+  let decoded = _url_decode_path(relative)
+  if decoded == nil { return _status(400, "Bad Request") }
+
+  # Resolve symlinks and dot segments, then enforce the canonical root boundary.
+  let path = _real_path(mount.root + "/" + decoded)
+  if path == nil or not _within_directory(mount.root, path) {
+    return _status(404, "Not Found")
+  }
+  if not _is_regular_file(path) { return _status(404, "Not Found") }
+  let body = _read_file(path)
+  if body == nil { return _status(404, "Not Found") }
+  return _response(200, {"Content-Type": _mime(path)}, body)
+}
+
+fn _dispatch_static(app, req) {
+  if req.method != "GET" { return nil }
+  let selected = nil
+  let selected_relative = ""
+  let best_len = -1
+  let i = 0
+  while i < len(app.statics) {
+    let mount = app.statics[i]
+    let relative = _static_relative(mount.prefix, req.path)
+    if relative != nil and len(mount.prefix) > best_len {
+      selected = mount
+      selected_relative = relative
+      best_len = len(mount.prefix)
+    }
+    i = i + 1
+  }
+  if selected == nil { return nil }
+  return _static_file(selected, selected_relative)
+}
+
 # ---------------------------------------------------------------- response
 
 fn _response(status, headers, body) {
@@ -364,6 +473,8 @@ fn _dispatch(app, req) {
     }
     i = i + 1
   }
+  let static_response = _dispatch_static(app, req)
+  if static_response != nil { return static_response }
   if app["on_fallback"] != nil {
     try {
       return app["on_fallback"](req)
@@ -443,7 +554,7 @@ fn not_found() {
 }
 
 fn new() {
-  let app = {"routes": [], "on_fallback": nil}
+  let app = {"routes": [], "statics": [], "on_fallback": nil}
 
   fn route(method, path, handler) {
     push(app.routes, {"method": method, "path": path, "handler": handler})
@@ -454,6 +565,27 @@ fn new() {
   fn patch(path, handler) { route("PATCH", path, handler) }
   fn remove(path, handler) { route("DELETE", path, handler) }
   fn fallback(handler) { app["on_fallback"] = handler }
+  fn static(prefix, directory) {
+    if type(prefix) != "string" { return false }
+    if type(directory) != "string" { return false }
+    if len(prefix) == 0 { return false }
+    if substr(prefix, 0, 1) != "/" { return false }
+    if _index_of(prefix, "?") >= 0 { return false }
+    if _index_of(prefix, "#") >= 0 { return false }
+    while len(prefix) > 1 and substr(prefix, len(prefix) - 1, 1) == "/" {
+      prefix = substr(prefix, 0, len(prefix) - 1)
+    }
+    let parts = _split(prefix, "/")
+    let i = 0
+    while i < len(parts) {
+      if parts[i] == "." or parts[i] == ".." { return false }
+      i = i + 1
+    }
+    let root = _real_path(directory)
+    if root == nil or not _is_directory(root) { return false }
+    push(app.statics, {"prefix": prefix, "root": root})
+    return true
+  }
 
   fn bind(port) { return net.listen(port) }
   fn bind_all(port) { return net.listen(port, "0.0.0.0") }
@@ -477,6 +609,7 @@ fn new() {
   app["patch"] = patch
   app["delete"] = remove
   app["fallback"] = fallback
+  app["static"] = static
   app["bind"] = bind
   app["bind_all"] = bind_all
   app["serve"] = serve

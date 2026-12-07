@@ -1,7 +1,7 @@
 # harbor
 
 A tiny HTTP server framework for C+, written as an external module on top of
-the built-in `net` module. No dependencies beyond C+ itself.
+the built-in `net` and `shell` modules.
 
 ```cplus
 import "harbor"
@@ -137,11 +137,31 @@ Handlers run inside `try/catch`; an uncaught C+ error becomes
 | `app.delete(path, handler)` | register a DELETE route |
 | `app.route(method, path, handler)` | register any method |
 | `app.fallback(handler)` | handler for unmatched routes |
+| `app.static(urlPrefix, directory)` | mount a directory under a URL prefix; returns `true` on success |
 | `app.bind(port)` | create a server socket on `127.0.0.1`; returns fd |
 | `app.bind_all(port)` | same, but on `0.0.0.0` |
 | `app.serve(server)` | accept loop for an existing server fd |
 | `app.listen(port)` | bind + print the URL + serve |
 | `app.listen_all(port)` | same, but on `0.0.0.0` |
+
+### Static directory
+
+Mount a directory to serve its files under a URL prefix:
+
+```cplus
+app.static("/public", "public")
+```
+
+Then `public/index.html` is served at `/public` and `/public/`, and
+`public/css/site.css` at `/public/css/site.css`. The mount only handles `GET`;
+explicit routes are checked first, and the most-specific matching static mount
+wins. Missing files return `404`.
+
+The directory is resolved when mounted. Requested paths are URL-decoded and
+canonicalized before serving; paths and symlinks that resolve outside the
+mounted directory are rejected with `404`. `app.static` returns `false` if its
+prefix or directory is invalid. Do not put secrets in a directory you mount.
+Paths are relative to the server process working directory.
 
 `port` may be `0` to let the OS choose a free port. Use `net.port(server)` to
 read the actual port, which is useful in tests:
@@ -163,13 +183,14 @@ app.serve(server)
 
 - One request at a time: the accept loop is single-threaded.
 - IPv4 only; no TLS.
-- No automatic static directory route, middleware, cookies, or sessions yet.
+- No middleware, cookies, or sessions yet.
 - Request bodies must use `Content-Length`; chunked transfer encoding is not
   supported. Bodies are capped at 8 MB, headers at 64 KB.
 - Header names are lower-cased on input. Response header names are written
   exactly as given.
 - `net.read`/`net.write` are byte-oriented, but C+ strings are NUL-terminated,
-  so do not send binary bodies containing `\x00`.
+  so `harbor.file`/`app.static` are for text files (HTML, CSS, JS, SVG, etc.);
+  binary files containing `\x00` are not supported.
 - Logs printed from `listen` are line-buffered on a terminal, but may be fully
   buffered when stdout is redirected to a file.
 
