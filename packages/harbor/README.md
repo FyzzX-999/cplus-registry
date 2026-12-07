@@ -1,0 +1,178 @@
+# harbor
+
+A tiny HTTP server framework for C+, written as an external module on top of
+the built-in `net` module. No dependencies beyond C+ itself.
+
+```cplus
+import "harbor"
+
+let app = harbor.new()
+
+app.get("/", fn(req) {
+  return "Hello from C+"
+})
+
+app.get("/hello/:name", fn(req) {
+  return "Hello, " + req.params.name
+})
+
+app.listen(8080)
+```
+
+```
+$ cplus app.cp
+harbor listening on http://127.0.0.1:8080
+$ curl http://127.0.0.1:8080/hello/budi
+Hello, budi
+```
+
+## Install
+
+From the C+ registry:
+
+```sh
+cplus install harbor
+```
+
+Then `import "harbor"` in any project. The installer copies the single
+`harbor.cp` file into `~/.local/share/cplus/modules/`.
+
+Manual alternative if you prefer a per-project copy:
+
+```sh
+mkdir -p modules
+cp packages/harbor/harbor.cp modules/
+```
+
+## Request
+
+Every handler receives a request dictionary:
+
+| Field | Type | Description |
+|---|---|---|
+| `req.method` | string | `GET`, `POST`, `PUT`, `PATCH`, `DELETE`, ... |
+| `req.path` | string | path without the query string |
+| `req.target` | string | original request target (path + query) |
+| `req.query` | dictionary | decoded query parameters |
+| `req.headers` | dictionary | header names lower-cased |
+| `req.body` | string | request body (empty for most GETs) |
+| `req.params` | dictionary | `:name` values captured by the route |
+
+```cplus
+app.get("/search", fn(req) {
+  return "q = " + req.query["q"]
+})
+
+app.get("/user/:id", fn(req) {
+  return "user " + req.params.id
+})
+```
+
+## Response
+
+Returning a string sends `200 text/plain`. Returning a dictionary gives full
+control:
+
+```cplus
+app.get("/created", fn(req) {
+  return {
+    "status": 201,
+    "headers": {"X-Example": "yes", "Content-Type": "text/plain"},
+    "body": "created"
+  }
+})
+```
+
+Helpers:
+
+| Helper | Result |
+|---|---|
+| `harbor.text(s)` | `200 text/plain` |
+| `harbor.html(s)` | `200 text/html` from a string |
+| `harbor.html_file(path)` | `200 text/html` from a file; `404` if unreadable |
+| `harbor.file(path)` | file response with MIME type guessed from the extension; `404` if unreadable |
+| `harbor.json(value)` | `200 application/json` using `json.stringify` |
+| `harbor.status(code, body)` | arbitrary status with `text/plain` |
+| `harbor.redirect(url)` | `302` with `Location` |
+| `harbor.redirect_code(url, code)` | redirect with a custom status |
+| `harbor.not_found()` | `404 Not Found` |
+
+```cplus
+app.get("/api", fn(req) {
+  return harbor.json({"ok": true, "query": req.query})
+})
+```
+
+HTML can be inline or loaded from a file:
+
+```cplus
+app.get("/", fn(req) {
+  return harbor.html("<h1>Hello</h1>")          // inline
+})
+
+app.get("/about", fn(req) {
+  return harbor.html_file("public/about.html")  // external file
+})
+
+app.get("/style.css", fn(req) {
+  return harbor.file("public/style.css")        // MIME from .css
+})
+```
+
+File paths are relative to the server process working directory. Do not pass an
+untrusted request path straight into `html_file`/`file`: validate it and reject
+`..` segments first. Files are read with `cat`, so this part is POSIX-only.
+
+Handlers run inside `try/catch`; an uncaught C+ error becomes
+`500 Internal Server Error` instead of killing the server.
+
+## App API
+
+| Method | Description |
+|---|---|
+| `app.get(path, handler)` | register a GET route |
+| `app.post(path, handler)` | register a POST route |
+| `app.put(path, handler)` | register a PUT route |
+| `app.patch(path, handler)` | register a PATCH route |
+| `app.delete(path, handler)` | register a DELETE route |
+| `app.route(method, path, handler)` | register any method |
+| `app.fallback(handler)` | handler for unmatched routes |
+| `app.bind(port)` | create a server socket on `127.0.0.1`; returns fd |
+| `app.bind_all(port)` | same, but on `0.0.0.0` |
+| `app.serve(server)` | accept loop for an existing server fd |
+| `app.listen(port)` | bind + print the URL + serve |
+| `app.listen_all(port)` | same, but on `0.0.0.0` |
+
+`port` may be `0` to let the OS choose a free port. Use `net.port(server)` to
+read the actual port, which is useful in tests:
+
+```cplus
+import "harbor"
+import "net"
+import "json"
+
+let app = harbor.new()
+app.get("/", fn(req) { return "ok" })
+
+let server = app.bind(0)
+json.write(arg(0), net.port(server))
+app.serve(server)
+```
+
+## Limits
+
+- One request at a time: the accept loop is single-threaded.
+- IPv4 only; no TLS.
+- No automatic static directory route, middleware, cookies, or sessions yet.
+- Request bodies must use `Content-Length`; chunked transfer encoding is not
+  supported. Bodies are capped at 8 MB, headers at 64 KB.
+- Header names are lower-cased on input. Response header names are written
+  exactly as given.
+- `net.read`/`net.write` are byte-oriented, but C+ strings are NUL-terminated,
+  so do not send binary bodies containing `\x00`.
+- Logs printed from `listen` are line-buffered on a terminal, but may be fully
+  buffered when stdout is redirected to a file.
+
+## License
+
+Same license as the C+ interpreter repository.

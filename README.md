@@ -38,6 +38,7 @@ tunggal; file pendamping belum disalin.
 Modul menjalankan kode saat diimpor, jadi katalog hanya boleh memuat modul yang
 telah ditinjau.
 
-Katalog awal menyediakan `float_utils`, modul satu file dengan helper pembulatan,
-clamp, interpolasi, dan perbandingan float dengan toleransi. Source package
-disimpan di `packages/float_utils/`.
+Katalog awal menyediakan `float_utils`, `rich`, dan `harbor`. `float_utils` dan
+`harbor` adalah modul satu file yang source package-nya disimpan langsung di
+repositori ini (`packages/float_utils/`, `packages/harbor/`); `rich` menunjuk ke
+repositori terpisah.

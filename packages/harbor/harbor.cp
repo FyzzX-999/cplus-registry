@@ -1,0 +1,489 @@
+# harbor.cp - a tiny HTTP server framework for C+ (external module)
+#
+# Requires the built-in `net` module. Single-threaded: one request at a time.
+# File responses use the built-in `shell` module to read files (`cat`), so this
+# module is POSIX-only, like `net`.
+#
+#   import "harbor"
+#   let app = harbor.new()
+#   app.get("/", fn(req) { return "Hello" })
+#   app.listen(8080)
+#
+# Handler receives a request dictionary:
+#   req.method   "GET", "POST", ...
+#   req.path     path without query string
+#   req.target   original request target (path + query)
+#   req.query    dictionary of query parameters
+#   req.headers  dictionary of lower-cased header names
+#   req.body     request body (string)
+#   req.params   dictionary of :params from the route pattern
+#
+# Handler returns a string (200 text/plain) or a response dictionary:
+#   {"status": 200, "headers": {...}, "body": "..."}
+# Helpers: harbor.json, harbor.text, harbor.html, harbor.html_file,
+#          harbor.file, harbor.status, harbor.redirect,
+#          harbor.redirect_code, harbor.not_found.
+
+import "net"
+import "json"
+import "shell"
+
+let _json_mod = json
+
+# ---------------------------------------------------------------- helpers
+
+fn _index_of(s, sub) {
+  if len(sub) == 0 { return 0 }
+  let i = 0
+  while i + len(sub) <= len(s) {
+    if substr(s, i, len(sub)) == sub { return i }
+    i = i + 1
+  }
+  return -1
+}
+
+fn _lower(s) {
+  let up = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+  let lo = "abcdefghijklmnopqrstuvwxyz"
+  let out = ""
+  let i = 0
+  while i < len(s) {
+    let ch = substr(s, i, 1)
+    let at = _index_of(up, ch)
+    if at >= 0 {
+      out = out + substr(lo, at, 1)
+    } else {
+      out = out + ch
+    }
+    i = i + 1
+  }
+  return out
+}
+
+fn _trim(s) {
+  let start = 0
+  let end = len(s)
+  while start < end {
+    let ch = substr(s, start, 1)
+    if ch == " " or ch == "\t" or ch == "\r" or ch == "\n" {
+      start = start + 1
+    } else {
+      break
+    }
+  }
+  while end > start {
+    let ch = substr(s, end - 1, 1)
+    if ch == " " or ch == "\t" or ch == "\r" or ch == "\n" {
+      end = end - 1
+    } else {
+      break
+    }
+  }
+  return substr(s, start, end - start)
+}
+
+# bungkus path untuk /bin/sh, aman untuk spasi dan tanda kutip
+fn _shell_quote(s) {
+  let out = "'"
+  let i = 0
+  while i < len(s) {
+    let ch = substr(s, i, 1)
+    if ch == "'" {
+      out = out + "'\\''"
+    } else {
+      out = out + ch
+    }
+    i = i + 1
+  }
+  return out + "'"
+}
+
+# baca isi file lewat `cat`; nil kalau tidak bisa dibaca
+fn _read_file(path) {
+  let r = shell.run("cat -- " + _shell_quote(path))
+  if not r.ok { return nil }
+  return r.out
+}
+
+fn _extension(path) {
+  let i = len(path) - 1
+  while i >= 0 {
+    let ch = substr(path, i, 1)
+    if ch == "." { return _lower(substr(path, i + 1, len(path) - i - 1)) }
+    if ch == "/" { break }
+    i = i - 1
+  }
+  return ""
+}
+
+fn _mime(path) {
+  let ext = _extension(path)
+  if ext == "html" or ext == "htm" { return "text/html; charset=utf-8" }
+  if ext == "css" { return "text/css; charset=utf-8" }
+  if ext == "js" { return "application/javascript; charset=utf-8" }
+  if ext == "json" { return "application/json; charset=utf-8" }
+  if ext == "txt" { return "text/plain; charset=utf-8" }
+  if ext == "svg" { return "image/svg+xml" }
+  if ext == "png" { return "image/png" }
+  if ext == "jpg" or ext == "jpeg" { return "image/jpeg" }
+  if ext == "gif" { return "image/gif" }
+  if ext == "webp" { return "image/webp" }
+  if ext == "ico" { return "image/x-icon" }
+  if ext == "woff2" { return "font/woff2" }
+  if ext == "pdf" { return "application/pdf" }
+  return "application/octet-stream"
+}
+
+fn _split(s, sep) {
+  let out = []
+  if len(sep) == 0 { return out }
+  let start = 0
+  let i = 0
+  while i + len(sep) <= len(s) {
+    if substr(s, i, len(sep)) == sep {
+      push(out, substr(s, start, i - start))
+      i = i + len(sep)
+      start = i
+    } else {
+      i = i + 1
+    }
+  }
+  push(out, substr(s, start, len(s) - start))
+  return out
+}
+
+fn _hexval(ch) {
+  return _index_of("0123456789abcdef", _lower(ch))
+}
+
+# decode %XX and '+' in a query string or path segment
+fn _url_decode(s) {
+  let out = ""
+  let i = 0
+  while i < len(s) {
+    let ch = substr(s, i, 1)
+    if ch == "+" {
+      out = out + " "
+      i = i + 1
+    } else if ch == "%" and i + 2 < len(s) {
+      let hi = _hexval(substr(s, i + 1, 1))
+      let lo = _hexval(substr(s, i + 2, 1))
+      if hi >= 0 and lo >= 0 {
+        let byte = hi * 16 + lo
+        if byte != 0 { out = out + chr(byte) }
+        i = i + 3
+      } else {
+        out = out + ch
+        i = i + 1
+      }
+    } else {
+      out = out + ch
+      i = i + 1
+    }
+  }
+  return out
+}
+
+fn _parse_query(qs) {
+  let out = {}
+  if qs == "" { return out }
+  let pairs = _split(qs, "&")
+  let i = 0
+  while i < len(pairs) {
+    let pair = pairs[i]
+    let eq = _index_of(pair, "=")
+    if eq >= 0 {
+      let key = _url_decode(substr(pair, 0, eq))
+      let value = _url_decode(substr(pair, eq + 1, len(pair) - eq - 1))
+      out[key] = value
+    } else {
+      out[_url_decode(pair)] = ""
+    }
+    i = i + 1
+  }
+  return out
+}
+
+# ---------------------------------------------------------------- request
+
+fn _read_request(c) {
+  let raw = ""
+  while true {
+    let chunk = net.read(c, 4096)
+    if chunk == nil { return nil }
+    raw = raw + chunk
+    if _index_of(raw, "\r\n\r\n") >= 0 { break }
+    if len(raw) > 65536 { return nil }   # header terlalu besar
+  }
+
+  let end = _index_of(raw, "\r\n\r\n")
+  let head = substr(raw, 0, end)
+  let rest = substr(raw, end + 4, len(raw) - end - 4)
+  let lines = _split(head, "\r\n")
+  let first = _split(lines[0], " ")
+  if len(first) < 2 { return nil }
+
+  let method = first[0]
+  let target = first[1]
+  let headers = {}
+  let i = 1
+  while i < len(lines) {
+    let line = lines[i]
+    let colon = _index_of(line, ":")
+    if colon > 0 {
+      let name = _lower(_trim(substr(line, 0, colon)))
+      headers[name] = _trim(substr(line, colon + 1, len(line) - colon - 1))
+    }
+    i = i + 1
+  }
+
+  if headers["expect"] != nil and _lower(headers["expect"]) == "100-continue" {
+    net.write(c, "HTTP/1.1 100 Continue\r\n\r\n")
+  }
+
+  let clen = 0
+  if headers["content-length"] != nil {
+    clen = int(headers["content-length"])
+    if clen == nil or clen < 0 { clen = 0 }
+  }
+  if clen > 8388608 { return nil }   # body maksimal 8 MB
+  let body = rest
+  while len(body) < clen {
+    let chunk = net.read(c, 4096)
+    if chunk == nil { break }
+    body = body + chunk
+  }
+  if len(body) > clen { body = substr(body, 0, clen) }
+
+  let path = target
+  let query = {}
+  let q = _index_of(target, "?")
+  if q >= 0 {
+    path = substr(target, 0, q)
+    query = _parse_query(substr(target, q + 1, len(target) - q - 1))
+  }
+
+  return {"method": method, "path": path, "target": target, "query": query,
+          "headers": headers, "body": body, "params": {}}
+}
+
+# params dictionary kalau route cocok, nil kalau tidak
+fn _match_route(route, method, path) {
+  if route.method != method { return nil }
+  let want = _split(route.path, "/")
+  let got = _split(path, "/")
+  if len(want) != len(got) { return nil }
+  let params = {}
+  let i = 0
+  while i < len(want) {
+    let seg = want[i]
+    if len(seg) > 0 and substr(seg, 0, 1) == ":" {
+      params[substr(seg, 1, len(seg) - 1)] = _url_decode(got[i])
+    } else if seg != got[i] {
+      return nil
+    }
+    i = i + 1
+  }
+  return params
+}
+
+# ---------------------------------------------------------------- response
+
+fn _response(status, headers, body) {
+  return {"status": status, "headers": headers, "body": body}
+}
+
+fn _reason(code) {
+  if code == 200 { return "OK" }
+  if code == 201 { return "Created" }
+  if code == 202 { return "Accepted" }
+  if code == 204 { return "No Content" }
+  if code == 301 { return "Moved Permanently" }
+  if code == 302 { return "Found" }
+  if code == 303 { return "See Other" }
+  if code == 304 { return "Not Modified" }
+  if code == 307 { return "Temporary Redirect" }
+  if code == 308 { return "Permanent Redirect" }
+  if code == 400 { return "Bad Request" }
+  if code == 401 { return "Unauthorized" }
+  if code == 403 { return "Forbidden" }
+  if code == 404 { return "Not Found" }
+  if code == 405 { return "Method Not Allowed" }
+  if code == 409 { return "Conflict" }
+  if code == 418 { return "I'm a teapot" }
+  if code == 422 { return "Unprocessable Entity" }
+  if code == 429 { return "Too Many Requests" }
+  if code == 500 { return "Internal Server Error" }
+  if code == 502 { return "Bad Gateway" }
+  if code == 503 { return "Service Unavailable" }
+  return "OK"
+}
+
+fn _send(c, resp) {
+  let status = 200
+  let headers = {}
+  let body = ""
+  if type(resp) == "dictionary" {
+    if resp["status"] != nil { status = resp["status"] }
+    if resp["headers"] != nil { headers = resp["headers"] }
+    if resp["body"] != nil { body = resp["body"] }
+  } else if resp != nil {
+    body = resp
+  }
+  if type(body) != "string" { body = str(body) }
+  if headers["Content-Type"] == nil {
+    headers["Content-Type"] = "text/plain; charset=utf-8"
+  }
+
+  let head = "HTTP/1.1 " + str(status) + " " + _reason(status) + "\r\n"
+  head = head + "Content-Length: " + str(len(body)) + "\r\n"
+  head = head + "Connection: close\r\n"
+  let names = keys(headers)
+  let i = 0
+  while i < len(names) {
+    head = head + names[i] + ": " + str(headers[names[i]]) + "\r\n"
+    i = i + 1
+  }
+  head = head + "\r\n"
+  net.write(c, head)
+  if len(body) > 0 { net.write(c, body) }
+}
+
+fn _dispatch(app, req) {
+  let i = 0
+  while i < len(app.routes) {
+    let route = app.routes[i]
+    let params = _match_route(route, req.method, req.path)
+    if params != nil {
+      req["params"] = params
+      try {
+        return route.handler(req)
+      } catch e {
+        return _status(500, "Internal Server Error: " + e)
+      }
+    }
+    i = i + 1
+  }
+  if app["on_fallback"] != nil {
+    try {
+      return app["on_fallback"](req)
+    } catch e {
+      return _status(500, "Internal Server Error: " + e)
+    }
+  }
+  return _status(404, "Not Found")
+}
+
+fn _serve(app, server) {
+  while true {
+    let c = net.accept(server)
+    net.timeout(c, 15000)
+    let req = _read_request(c)
+    if req == nil {
+      _send(c, _status(400, "Bad Request"))
+    } else {
+      _send(c, _dispatch(app, req))
+    }
+    net.close(c)
+  }
+}
+
+# ---------------------------------------------------------------- public
+
+fn _text_at(code, body) {
+  return _response(code, {"Content-Type": "text/plain; charset=utf-8"}, body)
+}
+
+fn _status(code, body) {
+  if body == nil { body = "" }
+  return _text_at(code, str(body))
+}
+
+fn text(s) {
+  return _text_at(200, s)
+}
+
+fn html(s) {
+  return _response(200, {"Content-Type": "text/html; charset=utf-8"}, s)
+}
+
+# sajikan file HTML dari disk; 404 kalau tidak bisa dibaca
+fn html_file(path) {
+  let body = _read_file(path)
+  if body == nil { return _status(404, "Not Found") }
+  return _response(200, {"Content-Type": "text/html; charset=utf-8"}, body)
+}
+
+# sajikan file apa pun; tipe konten ditebak dari ekstensi
+fn file(path) {
+  let body = _read_file(path)
+  if body == nil { return _status(404, "Not Found") }
+  return _response(200, {"Content-Type": _mime(path)}, body)
+}
+
+fn _json_response(obj) {
+  let headers = {"Content-Type": "application/json; charset=utf-8"}
+  return _response(200, headers, _json_mod.stringify(obj))
+}
+
+fn status(code, body) {
+  return _status(code, body)
+}
+
+fn redirect(url) {
+  return _response(302, {"Location": url}, "")
+}
+
+fn redirect_code(url, code) {
+  return _response(code, {"Location": url}, "")
+}
+
+fn not_found() {
+  return _status(404, "Not Found")
+}
+
+fn new() {
+  let app = {"routes": [], "on_fallback": nil}
+
+  fn route(method, path, handler) {
+    push(app.routes, {"method": method, "path": path, "handler": handler})
+  }
+  fn get(path, handler) { route("GET", path, handler) }
+  fn post(path, handler) { route("POST", path, handler) }
+  fn put(path, handler) { route("PUT", path, handler) }
+  fn patch(path, handler) { route("PATCH", path, handler) }
+  fn remove(path, handler) { route("DELETE", path, handler) }
+  fn fallback(handler) { app["on_fallback"] = handler }
+
+  fn bind(port) { return net.listen(port) }
+  fn bind_all(port) { return net.listen(port, "0.0.0.0") }
+  fn serve(server) { _serve(app, server) }
+
+  fn listen(port) {
+    let server = net.listen(port)
+    print("harbor listening on http://127.0.0.1:" + str(net.port(server)))
+    _serve(app, server)
+  }
+  fn listen_all(port) {
+    let server = net.listen(port, "0.0.0.0")
+    print("harbor listening on http://0.0.0.0:" + str(net.port(server)))
+    _serve(app, server)
+  }
+
+  app["route"] = route
+  app["get"] = get
+  app["post"] = post
+  app["put"] = put
+  app["patch"] = patch
+  app["delete"] = remove
+  app["fallback"] = fallback
+  app["bind"] = bind
+  app["bind_all"] = bind_all
+  app["serve"] = serve
+  app["listen"] = listen
+  app["listen_all"] = listen_all
+  return app
+}
+
+# public alias: harbor.json(obj) -> response with JSON body
+let json = _json_response
